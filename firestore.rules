@@ -1,0 +1,415 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isAuth() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isAuth() && request.auth.uid == uid;
+    }
+
+    function isStr(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isSha256(val) {
+      return val is string && val.matches('^[a-f0-9]{64}$');
+    }
+
+    function isIntRange(val, minVal, maxVal) {
+      return val is int && val >= minVal && val <= maxVal;
+    }
+
+    function isParticipant(callData, uid) {
+      return callData.originalCallerUid == uid || callData.originalCalleeUid == uid;
+    }
+
+    function callerUserPath(uid) {
+      return /databases/$(database)/documents/users/$(uid);
+    }
+
+    function callDocPath(callId) {
+      return /databases/$(database)/documents/calls/$(callId);
+    }
+
+    function validOffer(offer) {
+      return offer is map
+        && offer.keys().hasOnly(['type', 'sdp'])
+        && offer.type == 'offer'
+        && isStr(offer.sdp, 16, 30000);
+    }
+
+    function validAnswer(answer) {
+      return answer == null || (
+        answer is map
+        && answer.keys().hasOnly(['type', 'sdp'])
+        && answer.type == 'answer'
+        && isStr(answer.sdp, 16, 30000)
+      );
+    }
+
+    function validCandidate(data) {
+      return data.keys().hasAll(['candidate', 'sdpMid', 'sdpMLineIndex', 'senderUid', 'createdAt'])
+        && data.keys().hasOnly(['candidate', 'sdpMid', 'sdpMLineIndex', 'senderUid', 'createdAt'])
+        && isStr(data.candidate, 1, 2048)
+        && isStr(data.sdpMid, 0, 64)
+        && isIntRange(data.sdpMLineIndex, 0, 16)
+        && data.senderUid == request.auth.uid
+        && data.createdAt == request.time;
+    }
+
+    // Реестр уникальных внутренних номеров (перезапись чужого номера запрещена)
+    match /number_index/{phoneNumber} {
+      allow read: if isAuth();
+      allow create: if isAuth()
+        && !exists(/databases/$(database)/documents/number_index/$(phoneNumber))
+        && request.resource.data.uid == request.auth.uid;
+      allow update, delete: if false;
+    }
+
+    // Приватный профиль и FCM-токен (чужой профиль читать и листить запрещено)
+    match /users/{uid} {
+      allow list: if false;
+      allow get: if isOwner(uid);
+
+      allow create: if isOwner(uid)
+        && request.resource.data.keys().hasAll([
+          'displayName', 'emailHash', 'phoneHash', 'identifierMasked',
+          'fcmToken', 'autoConnectOnFlip', 'lastCallCreatedAt', 'updatedAt'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'displayName', 'emailHash', 'phoneHash', 'identifierMasked',
+          'fcmToken', 'autoConnectOnFlip', 'lastCallCreatedAt', 'updatedAt'
+        ])
+        && isStr(request.resource.data.displayName, 1, 60)
+        && isSha256(request.resource.data.emailHash)
+        && (request.resource.data.phoneHash == '' || isSha256(request.resource.data.phoneHash))
+        && isStr(request.resource.data.identifierMasked, 1, 80)
+        && isStr(request.resource.data.fcmToken, 0, 4096)
+        && request.resource.data.autoConnectOnFlip is bool
+        && request.resource.data.lastCallCreatedAt == request.time
+        && request.resource.data.updatedAt == request.time;
+
+      allow update: if isOwner(uid)
+        && request.resource.data.keys().hasOnly([
+          'displayName', 'emailHash', 'phoneHash', 'identifierMasked',
+          'fcmToken', 'autoConnectOnFlip', 'lastCallCreatedAt', 'updatedAt'
+        ])
+        && isStr(request.resource.data.displayName, 1, 60)
+        && request.resource.data.emailHash == resource.data.emailHash
+        && (request.resource.data.phoneHash == '' || isSha256(request.resource.data.phoneHash))
+        && isStr(request.resource.data.identifierMasked, 1, 80)
+        && isStr(request.resource.data.fcmToken, 0, 4096)
+        && request.resource.data.autoConnectOnFlip is bool
+        && request.resource.data.updatedAt == request.time
+        && (
+          request.resource.data.lastCallCreatedAt == resource.data.lastCallCreatedAt
+          || request.resource.data.lastCallCreatedAt == request.time
+        );
+
+      allow delete: if isOwner(uid);
+
+      // Личная книга контактов
+      match /contacts/{contactId} {
+        allow read, delete: if isOwner(uid);
+
+        allow create, update: if isOwner(uid)
+          && request.resource.data.keys().hasAll([
+            'peerUid', 'displayName', 'identifier', 'isFavorite', 'groupName', 'createdAt'
+          ])
+          && request.resource.data.keys().hasOnly([
+            'peerUid', 'displayName', 'identifier', 'isFavorite', 'groupName', 'createdAt'
+          ])
+          && isStr(request.resource.data.peerUid, 1, 128)
+          && request.resource.data.peerUid != uid
+          && isStr(request.resource.data.displayName, 1, 60)
+          && isStr(request.resource.data.identifier, 1, 100)
+          && request.resource.data.isFavorite is bool
+          && isStr(request.resource.data.groupName, 0, 40)
+          && request.resource.data.createdAt is timestamp;
+      }
+
+      // Журнал вызовов: нельзя менять старые записи, нельзя спамить чужим без активной сессии
+      match /call_logs/{logId} {
+        allow read, delete: if isOwner(uid);
+        allow update: if false;
+
+        allow create: if isAuth()
+          && request.resource.data.keys().hasAll([
+            'callId', 'peerUid', 'peerName', 'peerIdentifier', 'direction',
+            'durationSeconds', 'isPaklonk', 'isSicnorp', 'flipCount', 'createdAt'
+          ])
+          && request.resource.data.keys().hasOnly([
+            'callId', 'peerUid', 'peerName', 'peerIdentifier', 'direction',
+            'durationSeconds', 'isPaklonk', 'isSicnorp', 'flipCount', 'createdAt'
+          ])
+          && isStr(request.resource.data.callId, 8, 64)
+          && logId == request.resource.data.callId + '_' + uid
+          && isStr(request.resource.data.peerUid, 1, 128)
+          && request.resource.data.peerUid != uid
+          && isStr(request.resource.data.peerName, 1, 60)
+          && isStr(request.resource.data.peerIdentifier, 1, 80)
+          && request.resource.data.direction in ['incoming', 'outgoing', 'missed']
+          && isIntRange(request.resource.data.durationSeconds, 0, 86400)
+          && request.resource.data.isPaklonk is bool
+          && request.resource.data.isSicnorp is bool
+          && isIntRange(request.resource.data.flipCount, 0, 20)
+          && request.resource.data.createdAt == request.time
+          && validCallLogAgainstSession(uid, request.resource.data);
+      }
+    }
+
+    function validCallLogAgainstSession(targetUid, logData) {
+      let afterCall = getAfter(callDocPath(logData.callId)).data;
+      let expectedPeerUid = targetUid == afterCall.currentCallerUid
+        ? afterCall.currentCalleeUid
+        : afterCall.currentCallerUid;
+      let expectedPeerName = targetUid == afterCall.currentCallerUid
+        ? afterCall.calleeName
+        : afterCall.callerName;
+      let expectedPeerIdentifier = targetUid == afterCall.currentCallerUid
+        ? afterCall.calleeIdentifier
+        : afterCall.callerIdentifier;
+
+      return isParticipant(afterCall, request.auth.uid)
+        && isParticipant(afterCall, targetUid)
+        && logData.peerUid == expectedPeerUid
+        && logData.peerName == expectedPeerName
+        && logData.peerIdentifier == expectedPeerIdentifier
+        && logData.flipCount == afterCall.flipCount
+        && logData.isSicnorp == (afterCall.flipCount > 0)
+        && (
+          // Случай Паклонка (Papip): только пропущенный ровно 00:12 у обоих абонентов
+          (
+            logData.isPaklonk == true
+            && afterCall.status == 'paklonk'
+            && logData.direction == 'missed'
+            && logData.durationSeconds == 12
+          )
+          // Случай отклонения или сброса до ответа (зеркально с учётом Sicnorp)
+          || (
+            logData.isPaklonk == false
+            && afterCall.status in ['declined', 'missed']
+            && logData.durationSeconds == 0
+            && logData.direction == (targetUid == afterCall.currentCallerUid ? 'outgoing' : 'missed')
+          )
+          // Случай завершённого разговора (зеркально с учётом Sicnorp)
+          || (
+            logData.isPaklonk == false
+            && afterCall.status == 'ended'
+            && logData.durationSeconds == afterCall.durationSeconds
+            && logData.direction == (targetUid == afterCall.currentCallerUid ? 'outgoing' : 'incoming')
+          )
+        );
+    }
+
+    // Справочник поиска строго по точному SHA-256 хэшу (листинг запрещён)
+    match /directory/{hashId} {
+      allow list: if false;
+      allow get: if isAuth() && isSha256(hashId);
+
+      allow create: if isAuth()
+        && isSha256(hashId)
+        && request.resource.data.keys().hasAll([
+          'uid', 'displayName', 'identifierType', 'identifierMasked', 'updatedAt'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'uid', 'displayName', 'identifierType', 'identifierMasked', 'updatedAt'
+        ])
+        && request.resource.data.uid == request.auth.uid
+        && isStr(request.resource.data.displayName, 1, 60)
+        && request.resource.data.identifierType in ['email', 'phone']
+        && isStr(request.resource.data.identifierMasked, 1, 80)
+        && request.resource.data.updatedAt == request.time;
+
+      allow update: if isAuth()
+        && isSha256(hashId)
+        && resource.data.uid == request.auth.uid
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.keys().hasOnly([
+          'uid', 'displayName', 'identifierType', 'identifierMasked', 'updatedAt'
+        ])
+        && isStr(request.resource.data.displayName, 1, 60)
+        && request.resource.data.identifierType in ['email', 'phone']
+        && isStr(request.resource.data.identifierMasked, 1, 80)
+        && request.resource.data.updatedAt == request.time;
+
+      allow delete: if isAuth() && resource.data.uid == request.auth.uid;
+    }
+
+    // Сигнализация WebRTC + стейт-машина звонков
+    match /calls/{callId} {
+      allow list: if false;
+      allow get: if isAuth() && isParticipant(resource.data, request.auth.uid);
+
+      // Rate limit: минимум 3 секунды между исходящими вызовами (с проверкой через getAfter)
+      allow create: if isAuth()
+        && isStr(callId, 8, 64)
+        && request.resource.data.keys().hasAll([
+          'originalCallerUid', 'originalCalleeUid', 'currentCallerUid', 'currentCalleeUid',
+          'callerName', 'calleeName', 'callerIdentifier', 'calleeIdentifier',
+          'status', 'flipCount', 'callerAutoConnectOnFlip', 'calleeAutoConnectOnFlip',
+          'offer', 'answer', 'endedBy', 'durationSeconds',
+          'createdAt', 'updatedAt', 'endedAt'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'originalCallerUid', 'originalCalleeUid', 'currentCallerUid', 'currentCalleeUid',
+          'callerName', 'calleeName', 'callerIdentifier', 'calleeIdentifier',
+          'status', 'flipCount', 'callerAutoConnectOnFlip', 'calleeAutoConnectOnFlip',
+          'offer', 'answer', 'endedBy', 'durationSeconds',
+          'createdAt', 'updatedAt', 'endedAt'
+        ])
+        && request.resource.data.originalCallerUid == request.auth.uid
+        && request.resource.data.currentCallerUid == request.auth.uid
+        && isStr(request.resource.data.originalCalleeUid, 1, 128)
+        && request.resource.data.originalCalleeUid != request.auth.uid
+        && request.resource.data.currentCalleeUid == request.resource.data.originalCalleeUid
+        && isStr(request.resource.data.callerName, 1, 60)
+        && isStr(request.resource.data.calleeName, 1, 60)
+        && isStr(request.resource.data.callerIdentifier, 1, 80)
+        && isStr(request.resource.data.calleeIdentifier, 1, 80)
+        && request.resource.data.status == 'ringing'
+        && request.resource.data.flipCount == 0
+        && request.resource.data.callerAutoConnectOnFlip is bool
+        && request.resource.data.calleeAutoConnectOnFlip is bool
+        && validOffer(request.resource.data.offer)
+        && request.resource.data.answer == null
+        && request.resource.data.endedBy == ''
+        && request.resource.data.durationSeconds == 0
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.endedAt == null
+        && (
+          !('lastCallCreatedAt' in get(callerUserPath(request.auth.uid)).data)
+          || request.time >= get(callerUserPath(request.auth.uid)).data.lastCallCreatedAt + duration.value(3, 's')
+        )
+        && getAfter(callerUserPath(request.auth.uid)).data.lastCallCreatedAt == request.time;
+
+      allow update: if isAuth()
+        && isParticipant(resource.data, request.auth.uid)
+        && request.resource.data.originalCallerUid == resource.data.originalCallerUid
+        && request.resource.data.originalCalleeUid == resource.data.originalCalleeUid
+        && request.resource.data.offer == resource.data.offer
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time
+        && validAnswer(request.resource.data.answer)
+        && (
+          request.resource.data.answer == resource.data.answer
+          || (resource.data.answer == null && request.auth.uid == resource.data.originalCalleeUid)
+        )
+        && validCallTransition(resource.data, request.resource.data);
+
+      allow delete: if false;
+
+      match /offererCandidates/{candId} {
+        allow read: if isAuth() && isParticipant(get(callDocPath(callId)).data, request.auth.uid);
+        allow create: if isAuth()
+          && get(callDocPath(callId)).data.originalCallerUid == request.auth.uid
+          && validCandidate(request.resource.data);
+        allow update, delete: if false;
+      }
+
+      match /answererCandidates/{candId} {
+        allow read: if isAuth() && isParticipant(get(callDocPath(callId)).data, request.auth.uid);
+        allow create: if isAuth()
+          && get(callDocPath(callId)).data.originalCalleeUid == request.auth.uid
+          && validCandidate(request.resource.data);
+        allow update, delete: if false;
+      }
+    }
+
+    function validCallTransition(prev, next) {
+      let uid = request.auth.uid;
+      let isSameParticipants = next.currentCallerUid == prev.currentCallerUid
+        && next.currentCalleeUid == prev.currentCalleeUid
+        && next.callerName == prev.callerName
+        && next.calleeName == prev.calleeName
+        && next.callerIdentifier == prev.callerIdentifier
+        && next.calleeIdentifier == prev.calleeIdentifier
+        && next.flipCount == prev.flipCount;
+
+      let isSwappedParticipants = next.currentCallerUid == prev.currentCalleeUid
+        && next.currentCalleeUid == prev.currentCallerUid
+        && next.callerName == prev.calleeName
+        && next.calleeName == prev.callerName
+        && next.callerIdentifier == prev.calleeIdentifier
+        && next.calleeIdentifier == prev.callerIdentifier
+        && next.flipCount == prev.flipCount + 1
+        && next.flipCount <= 20;
+
+      return (
+        // Принятие вызова (обычного или после Sicnorp)
+        (
+          prev.status in ['ringing', 'inverted_ringing']
+          && uid == prev.currentCalleeUid
+          && next.status == 'active'
+          && isSameParticipants
+          && next.endedAt == null
+          && next.endedBy == ''
+          && next.durationSeconds == 0
+        )
+        // Запись SDP Answer оригинальным callee при автосоединении после Sicnorp
+        || (
+          prev.status == 'inverted_active'
+          && prev.answer == null
+          && next.answer != null
+          && uid == prev.originalCalleeUid
+          && next.status == 'inverted_active'
+          && isSameParticipants
+          && next.endedAt == null
+        )
+        // Кнопка «Сыклонить» / «Sicnorp» — зеркальная инверсия направления
+        || (
+          prev.status in ['ringing', 'inverted_ringing']
+          && uid == prev.currentCalleeUid
+          && next.status in ['inverted_ringing', 'inverted_active']
+          && isSwappedParticipants
+          && next.endedAt == null
+          && next.endedBy == ''
+          && next.durationSeconds == 0
+        )
+        // Кнопка «Паклонк» / «Papip» — сброс до ответа с записью 00:12
+        || (
+          prev.status in ['ringing', 'inverted_ringing']
+          && uid == prev.currentCalleeUid
+          && next.status == 'paklonk'
+          && isSameParticipants
+          && next.endedBy == uid
+          && next.durationSeconds == 12
+          && next.endedAt == request.time
+        )
+        // Обычный «Отклонить» / «Decline»
+        || (
+          prev.status in ['ringing', 'inverted_ringing']
+          && uid == prev.currentCalleeUid
+          && next.status == 'declined'
+          && isSameParticipants
+          && next.endedBy == uid
+          && next.durationSeconds == 0
+          && next.endedAt == request.time
+        )
+        // Отмена звонящим до ответа
+        || (
+          prev.status in ['ringing', 'inverted_ringing']
+          && uid == prev.currentCallerUid
+          && next.status == 'missed'
+          && isSameParticipants
+          && next.endedBy == uid
+          && next.durationSeconds == 0
+          && next.endedAt == request.time
+        )
+        // Завершение активного звонка любым участником
+        || (
+          prev.status in ['active', 'inverted_active']
+          && next.status == 'ended'
+          && isSameParticipants
+          && next.endedBy == uid
+          && isIntRange(next.durationSeconds, 0, 86400)
+          && next.endedAt == request.time
+        )
+      );
+    }
+  }
+}
