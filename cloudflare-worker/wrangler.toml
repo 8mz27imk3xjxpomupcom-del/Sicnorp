@@ -1,0 +1,9 @@
+name = "oneui-voip-push"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+# Секреты задаются через `wrangler secret put`:
+# - FIREBASE_PROJECT_ID
+# - FIREBASE_SERVICE_ACCOUNT_JSON
+# - METERED_APP_DOMAIN (опционально, например myapp.metered.live)
+# - METERED_SECRET_KEY (опционально, API-ключ бесплатного тарифа Metered TURN)
